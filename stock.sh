@@ -1,62 +1,50 @@
-#!/bin/bash
+#!/bin/zsh
 set -euo pipefail
 
-# Move to Jenkins workspace (or current directory when running locally)
-cd "${WORKSPACE:-$(pwd)}"
+# Move to the Jenkins workspace directory where stock.sh and stockQuote.py live
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
 
-echo "=========================================="
-echo "1. Setting up Python virtual environment"
-echo "=========================================="
+# Create a local virtual environment inside the workspace if missing
 if [ ! -d ".venv" ]; then
   python3 -m venv .venv
 fi
-source .venv/bin/activate
 
+# Install or update dependencies inside .venv
+.venv/bin/python -m pip install --upgrade pip -q
 if [ -f "requirements.txt" ]; then
-  pip install --quiet --upgrade pip
-  pip install --quiet -r requirements.txt
+  .venv/bin/pip install -r requirements.txt -q
 else
-  pip install --quiet yfinance pandas numpy plotly
+  .venv/bin/pip install yfinance pandas numpy plotly requests pymysql -q
 fi
 
-echo "=========================================="
-echo "2. Running stock report scripts"
-echo "=========================================="
-python3 stockQuote.py
-# Add any additional scripts below if needed:
-# python3 dynamicFactor.py
+# Ensure expected working subdirectories exist
+mkdir -p stockHTML stockfiles
 
-echo "=========================================="
-echo "3. Uploading reports to fastsnowboarder.com"
-echo "=========================================="
-LOG_FILE="upload.log"
-MAX_LOG_LINES=500
+echo "Running $SCRIPT_DIR/stockQuote.py..."
+.venv/bin/python stockQuote.py
+
+# Upload generated HTML reports to fastsnowboarder.com with retry loop
 REMOTE_DEST="fastsnow@fastsnowboarder.com:~/public_html/stock_report/"
 MAX_RETRIES=3
-RETRY_DELAY=15
+RETRY_DELAY=5
 
-# Trim upload.log to the most recent 500 lines
-if [ -f "$LOG_FILE" ]; then
-  tail -n "$MAX_LOG_LINES" "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+if ls stockHTML/*.html 1> /dev/null 2>&1; then
+  for ((i=1; i<=MAX_RETRIES; i++)); do
+    echo "Uploading HTML reports to $REMOTE_DEST (Attempt $i/$MAX_RETRIES)..."
+    if rsync -avz --timeout=30 stockHTML/*.html "$REMOTE_DEST"; then
+      echo "Upload succeeded."
+      break
+    fi
+
+    if [ "$i" -eq "$MAX_RETRIES" ]; then
+      echo "ERROR: Upload failed after $MAX_RETRIES attempts."
+      exit 1
+    fi
+
+    echo "Upload failed; retrying in ${RETRY_DELAY}s..."
+    sleep "$RETRY_DELAY"
+  done
+else
+  echo "WARNING: No .html files found in stockHTML/ to upload."
 fi
-
-echo "=== Upload started: $(date) ===" | tee -a "$LOG_FILE"
-
-for i in $(seq 1 "$MAX_RETRIES"); do
-  if rsync -avz --partial \
-    -e "ssh -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3" \
-    stockHTML/*.html "$REMOTE_DEST" 2>&1 | tee -a "$LOG_FILE"; then
-    echo "Upload succeeded on attempt $i: $(date)" | tee -a "$LOG_FILE"
-    break
-  fi
-
-  if [ "$i" -eq "$MAX_RETRIES" ]; then
-    echo "ERROR: Upload failed after $MAX_RETRIES attempts: $(date)" | tee -a "$LOG_FILE"
-    exit 1
-  fi
-
-  echo "Attempt $i/$MAX_RETRIES failed. Retrying in ${RETRY_DELAY}s..." | tee -a "$LOG_FILE"
-  sleep "$RETRY_DELAY"
-done
-
-echo "Done!"
